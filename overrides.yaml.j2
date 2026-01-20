@@ -1,0 +1,389 @@
+{% from 'service_account.j2' import svc_account %}
+{% from 'http_proxy.j2' import proxy_settings %}
+namespace: apigee
+securityContext:
+  seccompProfile:
+    type: RuntimeDefault
+gcp:
+  region: {{ overrides.gcp.region }}
+  projectID: {{ overrides.gcp.projectID }}
+
+org: {{ overrides.gcp.projectID }}
+serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'org', "") }}
+revision: {{ overrides.revision }}
+
+k8sCluster:
+  name: {{ overrides.k8sCluster.name }}
+  region: "{{ overrides.k8sCluster.region }}"
+
+instanceID: "{{ overrides.instanceID }}"
+enhanceProxyLimits: "{{ overrides.enhanceProxyLimits }}"
+contractProvider: "{{ overrides.contractProvider }}"
+guardrails:
+  enabled: true
+  serviceAccountPath: apigee-guardrails.json
+
+{% if overrides.imagePullSecrets -%}
+imagePullSecrets:
+- name: {{ overrides.imagePullSecrets }}
+{%- endif %}
+
+{{ proxy_settings(overrides.httpProxy|default(false), overrides.httpProxy.host, overrides.httpProxy.port, overrides.httpProxy.scheme|default('HTTPS'), overrides.httpProxy.username|default(''), overrides.httpProxy.password|default('')) }}
+
+{% if overrides.nodeSelector.requiredForScheduling != "" -%}
+nodeSelector:
+  requiredForScheduling: {{ overrides.nodeSelector.requiredForScheduling|default('false',true) }}
+  apigeeRuntime:
+    key: "{{ overrides.nodeSelector.apigeeRuntime.key|default('gke-nodepool') }}"
+    value: "{{ overrides.nodeSelector.apigeeRuntime.value|default('runtime') }}"
+  apigeeData:
+    key: "{{ overrides.nodeSelector.apigeeData.key|default('gke-nodepool') }}"
+    value: "{{ overrides.nodeSelector.apigeeData.value|default('data') }}"
+{%- endif %}
+
+
+{% if overrides.ingressGateways|default([])|length > 0 %}
+ingressGateways:
+{% endif %}
+{% for ing_gw in overrides.ingressGateways|default([]) -%}
+- name: {{ ing_gw.name }} # maximum 17 characters. See Known issue 243167389.
+  replicaCountMin: {{ ing_gw.replicaCountMin|default('2') }}
+  replicaCountMax: {{ ing_gw.replicaCountMax|default('10') }}
+  resources:
+    limits:
+      cpu: {{ ing_gw.resources.limits.cpu | default('2000m', true) }}
+      memory: {{ ing_gw.resources.limits.memory | default('1Gi', true) }}
+    requests:
+      cpu: {{ ing_gw.resources.requests.cpu | default('300m', true) }}
+      memory: {{ ing_gw.resources.requests.memory | default('128Mi', true) }}
+{% endfor %}
+
+
+virtualhosts:
+{% for vhost_data in overrides.virtualhosts -%}
+- name: {{ vhost_data.name }}
+  sslSecret: {{ vhost_data.sslSecret if vhost_data.sslSecret else vhost_data.name+"-ssl-secret" }}
+{% macro virtualhosts_tls_mode() %}
+{% if vhost_data.tlsMode|default('SIMPLE') == 'MUTUAL' -%}
+  tlsMode: MUTUAL
+{%- endif %}
+{% endmacro %}
+  {{ virtualhosts_tls_mode()|indent(4) }}
+  selector:
+{% macro virtualhosts_selector() %}
+{% if vhost_data.get('selector') -%}
+{% for k_s,v_s in vhost_data.get('selector').items() -%}
+
+{% set ing_gw_name = overrides.ingressGateways|default([]) | map(attribute='name') | list %}
+{% if k_s == 'ingress_name' -%}
+{% if v_s in ing_gw_name %}
+{{ '  ' }}{{ k_s }}: {{ v_s }}
+{% else %}
+  app: apigee-ingressgateway
+{% endif %}
+{% endif %}
+
+{% endfor %}
+{% else %}
+  app: apigee-ingressgateway
+{%- endif %}
+{% endmacro %}
+  {{ virtualhosts_selector() }}
+{% endfor %}
+
+envs:
+{% for each_env in overrides.envs -%}
+- name: {{ each_env.name }}
+  components:
+    synchronizer:
+      replicaCountMax: {{ each_env.get('synchronizer',{}).get('replicaCountMax',{}) if each_env.get('synchronizer',{}).get('replicaCountMax',{}) else '' }}
+      replicaCountMin: {{ each_env.get('synchronizer',{}).get('replicaCountMin',{}) if each_env.get('synchronizer',{}).get('replicaCountMin',{}) else '' }}
+    udca:
+      replicaCountMax: {{ each_env.get('udca',{}).get('replicaCountMax',{}) if each_env.get('udca',{}).get('replicaCountMax',{}) else '' }}
+      replicaCountMin: {{ each_env.get('udca',{}).get('replicaCountMin',{}) if each_env.get('udca',{}).get('replicaCountMin',{}) else '' }}
+    runtime:
+      replicaCountMax: {{ each_env.get('runtime',{}).get('replicaCountMax',{}) if each_env.get('runtime',{}).get('replicaCountMax',{}) else '' }}
+      replicaCountMin: {{ each_env.get('runtime',{}).get('replicaCountMin',{}) if each_env.get('runtime',{}).get('replicaCountMin',{}) else '' }}
+  serviceAccountSecretRefs:
+    synchronizer: {{ svc_account(create_service_account, deployment_environment,'synchronizer', overrides.synchronizer.serviceAccountRef) | indent(4) }}
+    udca: {{ svc_account(create_service_account, deployment_environment,'udca', overrides.udca.serviceAccountRef) | indent(4) }}
+    runtime: {{ svc_account(create_service_account, deployment_environment,'runtime', overrides.runtime.serviceAccountRef) | indent(4) }}
+  {{ proxy_settings(each_env.httpProxy|default(false), each_env.httpProxy.host, each_env.httpProxy.port, each_env.httpProxy.scheme|default('HTTPS'), each_env.httpProxy.username|default(''), each_env.httpProxy.password|default('')) | indent(2) }}
+{% endfor %}
+
+mart:
+  image:
+    url: "{{ overrides.mart.image.url }}"
+    tag: "{{ overrides.mart.image.tag }}"
+    pullPolicy: {{ overrides.mart.image.pullPolicy }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'mart', overrides.mart.serviceAccountRef) | indent(2) }}
+  replicaCountMax: {{ overrides.mart.replicaCountMax }}
+  replicaCountMin: {{ overrides.mart.replicaCountMax }}
+  resources:
+    limits:
+      cpu: {{ (overrides.mart.resources.limits | default({})).cpu | default(overrides.mart.resources.requests.cpu, true) }}
+      memory: {{ (overrides.mart.resources.limits | default({})).memory | default(overrides.mart.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.mart.resources.requests.cpu }}
+      memory: {{ overrides.mart.resources.requests.memory }}
+
+synchronizer:
+  replicaCountMax: {{ overrides.synchronizer.replicaCountMax }}
+  replicaCountMin: {{ overrides.synchronizer.replicaCountMin }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'synchronizer', overrides.synchronizer.serviceAccountRef) | indent(2) }}
+  resources:
+    limits:
+      cpu: {{ overrides.synchronizer.resources.limits.cpu | default(overrides.synchronizer.resources.requests.cpu, true) }}
+      memory: {{ overrides.synchronizer.resources.limits.memory | default(overrides.synchronizer.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.synchronizer.resources.requests.cpu }}
+      memory: {{ overrides.synchronizer.resources.requests.memory }}
+  image:
+    url: "{{ overrides.synchronizer.image.url }}"
+    tag: "{{ overrides.synchronizer.image.tag }}"
+    pullPolicy: {{ overrides.synchronizer.image.pullPolicy }}
+
+runtime:
+  replicaCountMax: {{ overrides.runtime.replicaCountMax }}
+  replicaCountMin: {{ overrides.runtime.replicaCountMin }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'runtime', overrides.runtime.serviceAccountRef) | indent(2) }}
+  resources:
+    limits:
+      cpu: {{ overrides.runtime.resources.limits.cpu | default(overrides.runtime.resources.requests.cpu, true) }}
+      memory: {{ overrides.runtime.resources.limits.memory | default(overrides.runtime.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.runtime.resources.requests.cpu }}
+      memory: {{ overrides.runtime.resources.requests.memory }}
+  image:
+    url: "{{ overrides.runtime.image.url }}"
+    tag: "{{ overrides.runtime.image.tag }}"
+    pullPolicy: {{ overrides.runtime.image.pullPolicy }}
+
+cassandra:
+  {% if cassandra_seed_host|default('',true) != '' -%}
+  multiRegionSeedHost: {{ cassandra_seed_host }}
+  {%- endif %}
+
+  datacenter: "{{ cassandra_dc }}"
+  replicaCount: {{ overrides.cassandra.replicaCount }}
+  hostNetwork: {{ overrides.cassandra.hostNetwork }}
+  resources:
+    limits:
+      cpu: {{ (overrides.cassandra.resources.limits | default({})).cpu | default(overrides.cassandra.resources.requests.cpu, true) }}
+      memory: {{ overrides.cassandra.resources.limits.memory | default(overrides.cassandra.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.cassandra.resources.requests.cpu }}
+      memory: {{ overrides.cassandra.resources.requests.memory }}
+  maxHeapSize: {{ overrides.cassandra.maxHeapSize }}
+  heapNewSize: {{ overrides.cassandra.heapNewSize }}
+  storage:
+    capacity: {{ overrides.cassandra.storage.capacity }}
+    storageClass: {{ overrides.cassandra.storage.storageClass }}
+  readinessProbe:
+    timeoutSeconds: 60
+    successThreshold: 2
+    failureThreshold: 2
+    periodSeconds: 10
+    initialDelaySeconds: 20 
+  {% if overrides.cassandra.auth.secret|default('',true) != '' -%}
+  auth:
+    secret: {{ overrides.cassandra.auth.secret }}
+    image:
+      url: "{{ overrides.cassandra.auth.image.url }}"
+      tag: "{{ overrides.cassandra.auth.image.tag }}"
+      pullPolicy: {{ overrides.cassandra.auth.image.pullPolicy }}
+  {%- endif %}
+
+  image:
+    url: "{{ overrides.cassandra.image.url }}"
+    tag: "{{ overrides.cassandra.image.tag }}"
+    pullPolicy: {{ overrides.cassandra.image.pullPolicy }}
+  backup:
+    enabled: {{ overrides.cassandra.backup.enabled }}
+    cloudProvider: {{ overrides.cassandra.backup.cloudProvider }}
+
+    {% if overrides.cassandra.backup.dbStorageBucket|default('',true) != '' -%}
+    dbStorageBucket: {{ overrides.cassandra.backup.dbStorageBucket }}
+    {%- endif %}
+
+    serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'cassandra', overrides.cassandra.backup.serviceAccountRef)}}
+    schedule: {{ overrides.cassandra.backup.schedule }}
+    image:
+      url: "{{ overrides.cassandra.backup.image.url }}"
+      tag: "{{ overrides.cassandra.backup.image.tag }}"
+      pullPolicy: {{ overrides.cassandra.backup.image.pullPolicy }}
+  restore:
+    enabled: {{ overrides.cassandra.restore.enabled }}
+    cloudProvider: {{ overrides.cassandra.restore.cloudProvider }}
+
+    {% if overrides.cassandra.restore.dbStorageBucket|default('',true) != '' -%}
+    dbStorageBucket: {{ overrides.cassandra.restore.dbStorageBucket }}
+    {%- endif %}
+
+    serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'cassandra', overrides.cassandra.restore.serviceAccountRef) }}
+    snapshotTimestamp: {{ overrides.cassandra.restore.snapshotTimestamp }}
+    image:
+      url: "{{ overrides.cassandra.restore.image.url }}"
+      tag: "{{ overrides.cassandra.restore.image.tag }}"
+      pullPolicy: {{ overrides.cassandra.restore.image.pullPolicy }}
+
+udca:
+  replicaCountMax: {{ overrides.udca.replicaCountMax }}
+  replicaCountMin: {{ overrides.udca.replicaCountMin }}
+  resources:
+    limits:
+      cpu: {{ (overrides.udca.resources.limits | default({})).cpu | default(overrides.udca.resources.requests.cpu, true) }}
+      memory: {{ (overrides.udca.resources.limits | default({})).memory | default(overrides.udca.resources.requests.memory | default('512Mi', true), true) }}
+    requests:
+      cpu: {{ overrides.udca.resources.requests.cpu }}
+  image:
+    url: "{{ overrides.udca.image.url }}"
+    tag: "{{ overrides.udca.image.tag }}"
+    pullPolicy: {{ overrides.udca.image.pullPolicy }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'udca', overrides.udca.serviceAccountRef) | indent(2) }}
+  fluentd:
+    image:
+      url: "{{ overrides.udca.fluentd.image.url }}"
+      tag: "{{ overrides.udca.fluentd.image.tag }}"
+      pullPolicy: {{ overrides.udca.fluentd.image.pullPolicy }}
+    resources:
+      limits:
+        cpu: {{ (overrides.udca.fluentd.resources.limits | default({})).cpu | default(overrides.udca.fluentd.resources.requests.cpu, true) }}
+        memory: {{ (overrides.udca.fluentd.resources.limits | default({})).memory | default(overrides.udca.fluentd.resources.requests.memory, true) }}
+      requests:
+        cpu: {{ overrides.udca.fluentd.resources.requests.cpu }}
+        memory: {{ overrides.udca.fluentd.resources.requests.memory }}
+
+logger:
+  enabled: {{ 'true' if overrides.logger.enabled else 'false' }}
+  image:
+    url: "{{ overrides.logger.image.url }}"
+    tag: "{{ overrides.logger.image.tag }}"
+    pullPolicy: {{ overrides.logger.image.pullPolicy }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'logger', overrides.logger.serviceAccountRef) | indent(2) }}
+  {% if overrides.logger.envVars|default('',true) != '' -%}
+  envVars:
+  {% for key, value in overrides.logger.envVars.items() %}
+  {{ key }}: {{ value }}
+  {% endfor %}
+  {%- endif %}
+
+  resources:
+    limits:
+      cpu: {{ (overrides.logger.resources.limits | default({})).cpu | default(overrides.logger.resources.requests.cpu, true) }}
+      memory: {{ (overrides.logger.resources.limits | default({})).memory | default(overrides.logger.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.logger.resources.requests.cpu }}
+      memory: {{ overrides.logger.resources.requests.memory }}
+    # proxyURL: {{ overrides.logger.proxyURL|default('', true) }}
+  {% if overrides.logger.proxyURL|default('',true) != '' -%}
+  proxyURL: {{ overrides.logger.proxyURL }}
+  {%- endif %}
+
+
+metrics:
+  prometheus:
+    image:
+      url: "{{ overrides.metrics.prometheus.image.url }}"
+      tag: "{{ overrides.metrics.prometheus.image.tag }}"
+      pullPolicy: {{ overrides.metrics.prometheus.image.pullPolicy }}
+  sdSidecar:
+    image:
+      url: "{{ overrides.metrics.sdSidecar.image.url }}"
+      tag: "{{ overrides.metrics.sdSidecar.image.tag }}"
+      pullPolicy: {{ overrides.metrics.sdSidecar.image.pullPolicy }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'metrics', overrides.metrics.serviceAccountRef) | indent(2) }}
+  {% if overrides.metrics.proxyURL|default('',true) != '' -%}
+  proxyURL: {{ overrides.metrics.proxyURL }}
+  {%- endif %}
+
+connectAgent:
+  replicaCountMax: {{ overrides.connectAgent.replicaCountMax }}
+  replicaCountMin: {{ overrides.connectAgent.replicaCountMin }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'mart', overrides.mart.serviceAccountRef) | indent(2) }}
+  image:
+    url: "{{ overrides.connectAgent.image.url }}"
+    tag: "{{ overrides.connectAgent.image.tag }}"
+    pullPolicy: {{ overrides.connectAgent.image.pullPolicy }}
+  resources:
+    limits:
+      cpu: {{ (overrides.connectAgent.resources.limits | default({})).cpu | default(overrides.connectAgent.resources.requests.cpu, true) }}
+      memory: {{ (overrides.connectAgent.resources.limits | default({})).memory | default(overrides.connectAgent.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.connectAgent.resources.requests.cpu }}
+      memory: {{ overrides.connectAgent.resources.requests.memory }}
+
+watcher:
+  replicaCountMax: {{ overrides.watcher.replicaCountMax }}
+  replicaCountMin: {{ overrides.watcher.replicaCountMin }}
+  image:
+    url: "{{ overrides.watcher.image.url }}"
+    tag: "{{ overrides.watcher.image.tag }}"
+    pullPolicy: {{ overrides.watcher.image.pullPolicy }}
+  serviceAccountRef: {{ svc_account(create_service_account, deployment_environment,'watcher', overrides.watcher.serviceAccountRef) | indent(2) }}
+  resources:
+    limits:
+      cpu: {{ (overrides.watcher.resources.limits | default({})).cpu | default(overrides.watcher.resources.requests.cpu, true) }}
+      memory: {{ (overrides.watcher.resources.limits | default({})).memory | default(overrides.watcher.resources.requests.memory, true) }}
+    requests:
+      cpu: {{ overrides.watcher.resources.requests.cpu }}
+      memory: {{ overrides.watcher.resources.requests.memory }}
+
+redis:
+  replicaCount: {{ overrides.redis.replicaCount }}
+  image:
+    url: "{{ overrides.redis.image.url }}"
+    tag: "{{ overrides.redis.image.tag }}"
+    pullPolicy: {{ overrides.redis.image.pullPolicy }}
+  envoy:
+    replicaCountMax: {{ overrides.redis.envoy.replicaCountMax }}
+    replicaCountMin: {{ overrides.redis.envoy.replicaCountMin }}
+    image:
+      url: "{{ overrides.redis.envoy.image.url }}"
+      tag: "{{ overrides.redis.envoy.image.tag }}"
+      pullPolicy: {{ overrides.redis.envoy.image.pullPolicy }}
+    resources:
+      limits:
+        cpu: {{ (overrides.redis.envoy.resources.limits | default({})).cpu | default(overrides.redis.envoy.resources.requests.cpu, true) }}
+        memory: {{ (overrides.redis.envoy.resources.limits | default({})).memory | default(overrides.redis.envoy.resources.requests.memory | default('512Mi', true), true) }}
+      requests:
+        cpu: {{ overrides.redis.envoy.resources.requests.cpu }}
+        {% if overrides.redis.envoy.resources.requests.memory|default('', true) != '' %}
+        memory: {{ overrides.redis.envoy.resources.requests.memory }}
+        {% endif %}
+  resources:
+    limits:
+      cpu: {{ (overrides.redis.resources.limits | default({})).cpu | default(overrides.redis.resources.requests.cpu, true) }}
+      memory: {{ (overrides.redis.resources.limits | default({})).memory | default(overrides.redis.resources.requests.memory | default('512Mi', true), true) }}
+    requests:
+      cpu: {{ overrides.redis.resources.requests.cpu }}
+      {% if overrides.redis.resources.requests.memory|default('', true) != '' %}
+      memory: {{ overrides.redis.resources.requests.memory }}
+      {% endif %}
+
+ao:
+  args:
+    # This configuration is introduced in hybrid v1.8
+    disableIstioConfigInAPIServer: true
+  image:
+    url: "{{ overrides.ao.image.url }}"
+    tag: "{{ overrides.ao.image.tag }}"
+    pullPolicy: {{ overrides.ao.image.pullPolicy }}
+  installer:
+    image:
+      url: "{{ overrides.ao.installer.image.url }}"
+      tag: "{{ overrides.ao.installer.image.tag }}"
+      pullPolicy: {{ overrides.ao.installer.image.pullPolicy }}
+  resources:
+    requests:
+      cpu: {{ (overrides.ao.resources.requests | default({})).cpu | default(overrides.ao.resources.requests.cpu | default('200m', true), true) }}
+      memory: {{ (overrides.ao.resources.requests | default({})).memory | default(overrides.ao.resources.requests.memory | default('512Mi', true), true) }}
+    limits:
+      cpu: {{ (overrides.ao.resources.limits | default({})).cpu | default('1000m', true) }}
+      memory: {{ (overrides.ao.resources.limits | default({})).memory | default('1024Mi', true) }}
+
+kubeRBACProxy:
+  image:
+    url: "{{ overrides.kubeRBACProxy.image.url }}"
+    tag: "{{ overrides.kubeRBACProxy.image.tag }}"
+    pullPolicy: {{ overrides.kubeRBACProxy.image.pullPolicy }}
